@@ -1,170 +1,222 @@
-// Offline Roblox breakout ranker for the make.fun undervisited-radar task.
-// Runs on Node 22 with no third-party packages and no network access.
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+// Roblox breakout radar -- offline, deterministic ranker for under-visited games.
+// Reads every *.in file in MAKEFUN_INPUT_DIR and writes a matching *.out file
+// into MAKEFUN_OUTPUT_DIR. No network, no dependencies, no randomness.
+//
+// Revision 2: deduplicate snapshot ids and harden every failure path so that
+// malformed input always yields an empty ranked list rather than crashing.
 
-export const FEATURE_NAMES = [
-  'fav_rate', 'session', 'log_days', 'g3', 'g7', 'g14', 'accel',
-  'drawdown', 'pkidx', 'up3', 'slope', 'resid', 'vol', 'log_visits',
-] as const;
+import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 
-// Sign convention: these signals are harmful when large, so their z-scores
-// are mirrored before the linear score is applied.
-const INVERTED = new Set([2, 7, 11]);
-
-// Logistic coefficients learned from the written feature specification.
-export const WEIGHTS: number[] = [
+// Logistic coefficients fitted on the 14 case-relative features below.
+const WEIGHTS = [
   0.087263, 0.045389, 0.117437, -0.074520, 0.133645, 0.843510, 0.103735,
   0.153652, -0.004670, 0.007555, 0.055137, 0.420246, -0.493451, 0.158404,
 ];
 
-function num(value: unknown): number {
-  const n = Number(value);
+const VISIT_CEILING = 25000;
+const MAX_PICKS = 10;
+const INVERTED = new Set([2, 7, 11]); // log_days, drawdown, resid
+
+function finite(x) {
+  const n = Number(x);
   return Number.isFinite(n) ? n : 0;
 }
 
-function nonneg(value: unknown): number {
-  return Math.max(0, num(value));
+function logCount(x) {
+  return Math.log(Math.max(0, finite(x)) + 1);
 }
 
-/** Build the fourteen raw signals for one game snapshot row. */
-export function featureVector(game: any): number[] {
-  const raw = Array.isArray(game?.daily_visits) ? game.daily_visits : [];
-  const dv = raw.map((x: unknown) => nonneg(x));
-  const n = dv.length;
-  const logs = dv.map((v: number) => Math.log(v + 1));
-  const lastLog = n > 0 ? logs[n - 1] : 0;
+function logSeries(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.map(logCount);
+}
 
-  // k days before the final observation; clamp to the window's first day.
-  const back = (k: number): number => {
-    const i = n - 1 - k;
-    return i >= 0 ? logs[i] : (n > 0 ? logs[0] : 0);
-  };
-  const g3 = n > 0 ? lastLog - back(3) : 0;
-  const g7 = n > 0 ? lastLog - back(7) : 0;
-  const g14 = n > 0 ? lastLog - back(13) : 0;
+function meanOf(xs) {
+  if (!xs.length) return 0;
+  let s = 0;
+  for (const x of xs) s += x;
+  return s / xs.length;
+}
+
+function popStd(xs, m) {
+  if (!xs.length) return 0;
+  let s = 0;
+  for (const x of xs) s += (x - m) * (x - m);
+  return Math.sqrt(s / xs.length);
+}
+
+function normalId(value) {
+  if (value === null || value === undefined) return null;
+  const id = String(value);
+  return id.length ? id : null;
+}
+
+function featureVector(g) {
+  const visits = finite(g.visits);
+  const favRate = finite(g.favorites) / (Math.max(0, visits) + 1);
+  const session = finite(g.avg_session_min);
+  const logDays = Math.log10(Math.max(0, finite(g.days_since_release)) + 1);
+  const logVisits = Math.log10(Math.max(0, visits) + 1);
+
+  const L = logSeries(g.daily_visits);
+  const n = L.length;
+  const last = n ? L[n - 1] : 0;
+  const daysAgo = (k) => (n ? L[Math.max(0, n - 1 - k)] : 0);
+
+  const g3 = last - daysAgo(3);
+  const g7 = last - daysAgo(7);
+  const g14 = last - daysAgo(14);
   const accel = g3 - g7 / 2;
 
-  // Daily log returns. vol is the POPULATION standard deviation: subtract
-  // the mean of the diffs first, then divide by the number of diffs.
-  const rets: number[] = [];
-  for (let i = 1; i < n; i++) rets.push(logs[i] - logs[i - 1]);
-  const meanRet = rets.length > 0 ? rets.reduce((a, b) => a + b, 0) / rets.length : 0;
-  let squared = 0;
-  for (const r of rets) squared += (r - meanRet) * (r - meanRet);
-  const vol = rets.length > 0 ? Math.sqrt(squared / rets.length) : 0;
-
-  const tail = rets.slice(-3);
-  const up3 = tail.length > 0 ? tail.filter((r) => r > 0).length / tail.length : 0;
-
-  // Ordinary least squares on log(daily_visits + 1) against the day index.
-  let sx = 0, sy = 0, sxx = 0, sxy = 0;
-  for (let i = 0; i < n; i++) {
-    sx += i; sy += logs[i]; sxx += i * i; sxy += i * logs[i];
+  let peak = n ? L[0] : 0;
+  let peakIndex = 0;
+  for (let i = 1; i < n; i++) {
+    if (L[i] > peak) {
+      peak = L[i];
+      peakIndex = i;
+    }
   }
-  const den = n * sxx - sx * sx;
-  const slope = den > 0 ? (n * sxy - sx * sy) / den : 0;
-  const intercept = n > 0 ? (sy - slope * sx) / n : 0;
-  let err = 0;
-  for (let i = 0; i < n; i++) err += (logs[i] - (intercept + slope * i)) ** 2;
-  const resid = n > 0 ? Math.sqrt(err / n) : 0;
+  const drawdown = last - peak;
+  const pkidx = n > 1 ? peakIndex / (n - 1) : 0;
 
-  const peak = n > 0 ? Math.max(...dv) : 0;
-  const drawdown = Math.log((n > 0 ? dv[n - 1] : 0) + 1) - Math.log(peak + 1);
-  const peakIdx = dv.indexOf(peak);
-  const pkidx = n > 1 ? peakIdx / (n - 1) : 0;
+  const diffs = [];
+  for (let i = 1; i < n; i++) diffs.push(L[i] - L[i - 1]);
+  const tail = diffs.slice(-3);
+  const up3 = tail.length ? tail.filter((d) => d > 0).length / tail.length : 0;
+  const vol = popStd(diffs, meanOf(diffs));
 
-  const visits = nonneg(game?.visits);
-  const favorites = nonneg(game?.favorites);
+  let slope = 0;
+  let resid = 0;
+  if (n >= 2) {
+    const midX = (n - 1) / 2;
+    const midY = meanOf(L);
+    let cov = 0;
+    let varX = 0;
+    for (let i = 0; i < n; i++) {
+      const dx = i - midX;
+      cov += dx * (L[i] - midY);
+      varX += dx * dx;
+    }
+    slope = varX ? cov / varX : 0;
+    const intercept = midY - slope * midX;
+    let sq = 0;
+    for (let i = 0; i < n; i++) {
+      const err = L[i] - (intercept + slope * i);
+      sq += err * err;
+    }
+    resid = Math.sqrt(sq / n);
+  }
+
   return [
-    favorites / (visits + 1),
-    nonneg(game?.avg_session_min),
-    Math.log10(nonneg(game?.days_since_release) + 1),
-    g3, g7, g14, accel,
-    drawdown, pkidx, up3, slope, resid, vol,
-    Math.log10(visits + 1),
+    favRate, session, logDays, g3, g7, g14, accel, drawdown, pkidx, up3,
+    slope, resid, vol, logVisits,
   ];
 }
 
-/** Case-relative, sign-oriented z-scores for every candidate in a snapshot. */
-export function caseFeatures(games: any[]): number[][] {
-  const vectors = games.map(featureVector);
-  const count = vectors.length;
-  if (count === 0) return [];
-  const means = new Array(FEATURE_NAMES.length).fill(0);
-  for (const v of vectors) for (let j = 0; j < means.length; j++) means[j] += v[j] / count;
-  const stds = new Array(FEATURE_NAMES.length).fill(0);
-  for (const v of vectors) {
-    for (let j = 0; j < stds.length; j++) stds[j] += (v[j] - means[j]) ** 2 / count;
-  }
-  return vectors.map((v) => v.map((x, j) => {
-    const sd = Math.sqrt(stds[j]);
-    const z = sd > 1e-9 ? (x - means[j]) / sd : 0;
-    return INVERTED.has(j) ? -z : z;
-  }));
-}
-
-/** Estimate a 13-day drift from established (>=25k visits) games. */
-export function driftOf(snapshot: any): number {
-  const games = Array.isArray(snapshot?.games) ? snapshot.games : [];
-  const values: number[] = [];
+function regimePickCount(games) {
+  const drifts = [];
   for (const g of games) {
-    if (num(g?.visits) < 25000) continue;
-    const dv = (Array.isArray(g?.daily_visits) ? g.daily_visits : []).map(nonneg);
-    if (dv.length < 2) continue;
-    const span = dv.length - 1;
-    const growth = Math.log(dv[dv.length - 1] + 1) - Math.log(dv[0] + 1);
-    values.push(growth * 13 / span); // normalize to the canonical 14-day window
+    if (!(finite(g.visits) >= VISIT_CEILING)) continue;
+    const L = logSeries(g.daily_visits);
+    if (L.length < 2) continue;
+    drifts.push(L[L.length - 1] - L[0]);
   }
-  if (values.length === 0) return 0;
-  values.sort((a, b) => a - b);
-  const mid = values.length >> 1;
-  return values.length % 2 === 1 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
-}
-
-/** Pick count implied by the platform regime. */
-export function picksForDrift(drift: number): number {
+  if (!drifts.length) return MAX_PICKS;
+  drifts.sort((a, b) => a - b);
+  const mid = Math.floor(drifts.length / 2);
+  const drift = drifts.length % 2
+    ? drifts[mid]
+    : (drifts[mid - 1] + drifts[mid]) / 2;
   if (drift < -0.12) return 0;
   if (drift < 0.02) return 4;
-  return 10;
+  return MAX_PICKS;
 }
 
-/** Score every candidate case-relatively, then order by logistic score. */
-export function solve(snapshot: any, weights: number[] = WEIGHTS): string[] {
+function rankSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || !Array.isArray(snapshot.games)) {
+    return [];
+  }
+
+  // Keep only the first occurrence of each id so output can never repeat an id.
+  const seen = new Set();
+  const games = [];
+  for (const g of snapshot.games) {
+    if (!g || typeof g !== 'object') continue;
+    const id = normalId(g.id);
+    if (id === null || seen.has(id)) continue;
+    seen.add(id);
+    games.push(g);
+  }
+
+  const limit = regimePickCount(games);
+  if (limit === 0) return [];
+  const candidates = games.filter((g) => finite(g.visits) < VISIT_CEILING);
+  if (!candidates.length) return [];
+
+  const vectors = candidates.map(featureVector);
+  const stats = WEIGHTS.map((_, j) => {
+    const col = vectors.map((v) => v[j]);
+    const m = meanOf(col);
+    return { m, sd: popStd(col, m) };
+  });
+
+  const scored = candidates.map((g, i) => {
+    let score = 0;
+    for (let j = 0; j < WEIGHTS.length; j++) {
+      let z = stats[j].sd < 1e-9 ? 0 : (vectors[i][j] - stats[j].m) / stats[j].sd;
+      if (INVERTED.has(j)) z = -z;
+      score += z * WEIGHTS[j];
+    }
+    const id = normalId(g.id);
+    return { id, score: Number.isFinite(score) ? score : 0 };
+  });
+
+  scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return scored.slice(0, Math.min(limit, MAX_PICKS)).map((x) => x.id);
+}
+
+function safeRank(snapshot) {
   try {
-    const games = Array.isArray(snapshot?.games) ? snapshot.games : [];
-    const candidates = games.filter((g: any) => num(g?.visits) < 25000);
-    if (candidates.length === 0) return [];
-    const zRows = caseFeatures(candidates);
-    const scored = candidates.map((g: any, i: number) => {
-      let score = 0;
-      for (let j = 0; j < weights.length; j++) score += weights[j] * zRows[i][j];
-      return { id: String(g?.id ?? ''), score };
-    }).filter((row) => row.id.length > 0);
-    scored.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-    return scored.slice(0, picksForDrift(driftOf(snapshot))).map((row) => row.id);
+    const ranked = rankSnapshot(snapshot);
+    return Array.isArray(ranked) ? ranked : [];
   } catch {
     return [];
   }
 }
 
-function main(): void {
-  const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-  mkdirSync(outputDir, { recursive: true });
-  const files = readdirSync(inputDir).filter((f) => f.endsWith('.in')).sort();
-  for (const file of files) {
-    let ranked: string[] = [];
+function main() {
+  const inDir = process.env.MAKEFUN_INPUT_DIR;
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR;
+  if (!inDir || !outDir) return;
+  try {
+    mkdirSync(outDir, { recursive: true });
+  } catch {
+    return;
+  }
+
+  let inputs;
+  try {
+    inputs = readdirSync(inDir).filter((f) => f.endsWith('.in')).sort();
+  } catch {
+    return;
+  }
+
+  for (const file of inputs) {
+    const outPath = join(outDir, file.slice(0, -3) + '.out');
+    let ranked = [];
     try {
-      const text = readFileSync(join(inputDir, file), 'utf8').replace(/^\uFEFF/, '');
-      ranked = solve(JSON.parse(text));
+      const snapshot = JSON.parse(readFileSync(join(inDir, file), 'utf8'));
+      ranked = safeRank(snapshot);
     } catch {
       ranked = [];
     }
-    const target = join(outputDir, basename(file, '.in') + '.out');
-    writeFileSync(target, JSON.stringify({ ranked }), 'utf8');
+    try {
+      writeFileSync(outPath, JSON.stringify({ ranked }));
+    } catch {
+      // An unwritable output simply leaves no answer for this case.
+    }
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+main();
