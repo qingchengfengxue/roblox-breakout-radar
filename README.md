@@ -14,7 +14,11 @@ quality, age, multi-scale visit growth (1/3/7/14 day), acceleration, peak
 recency, drawdown, growth consistency and trend residual — standardises them
 within the snapshot, and scores them with a fixed logistic weight vector
 fitted on the kit's 12 labelled practice weeks with leave-one-week-out
-validation.
+validation. The shipped vector uses the stronger L2-regularised fit
+(alpha 5.0): it keeps the same practice pass set while reducing the swing
+of borderline cases across held-out weeks. The volatility feature uses the
+population standard deviation of daily log-returns, exactly as in training,
+instead of the root-mean-square of the returns.
 
 The platform's weekly "regime" is inferred from the drift of established
 games' daily visits. Weeks with strongly negative drift (no breakouts in the

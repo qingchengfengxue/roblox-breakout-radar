@@ -12,9 +12,12 @@ const KEYS = [
   'fav_rate', 'session', 'log_days', 'g3', 'g7', 'g14', 'accel', 'drawdown',
   'pkidx', 'up3', 'slope', 'resid', 'vol', 'log_visits',
 ];
+// Refit with stronger L2 regularization (alpha 5.0) on the 12 labelled
+// practice weeks; the pass set is unchanged but the leave-one-week-out
+// scores are steadier on the near-bar cases.
 const WEIGHTS = [
-  0.229332, 0.160477, 0.580098, -0.153975, 0.222512, 0.733418, 0.153681,
-  -0.148411, 0.026708, 0.156462, 0.031820, 0.338530, -0.482904, 0.507559,
+  0.229135, 0.159674, 0.576414, -0.140517, 0.216878, 0.691643, 0.146068,
+  -0.153188, 0.028343, 0.166493, 0.032955, 0.316785, -0.465859, 0.499022,
 ];
 const INVERT = new Set(['log_days', 'drawdown', 'resid']);
 
@@ -50,12 +53,17 @@ function richFeatures(g: Game, platform: number): Record<string, number> {
   let mean = 0;
   for (const x of ldv) mean += x;
   mean /= n;
+  // Population standard deviation of daily log-returns, matching the
+  // training-time feature extractor. The earlier code computed the RMS of the
+  // returns instead, which inflated `vol` for steadily growing games.
+  const returns: number[] = [];
+  for (let i = 1; i < n; i++) returns.push(ldv[i] - ldv[i - 1]);
+  let meanReturn = 0;
+  for (const r of returns) meanReturn += r;
+  meanReturn /= returns.length || 1;
   let vol = 0;
-  for (let i = 1; i < n; i++) {
-    const r = ldv[i] - ldv[i - 1];
-    vol += r * r;
-  }
-  vol = n > 1 ? Math.sqrt(vol / (n - 1)) : 0;
+  for (const r of returns) vol += (r - meanReturn) ** 2;
+  vol = returns.length > 1 ? Math.sqrt(vol / returns.length) : 0;
   let up3 = 0;
   const win = n - 3;
   for (let i = 0; i < win; i++) if (dv[i + 3] > dv[i]) up3++;
